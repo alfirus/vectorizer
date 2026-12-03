@@ -1,0 +1,9 @@
+# gitleaks allowlist — PLACEHOLDER curl examples only (no live secrets).
+# Tree-scan bar: history predates the bar and is out of scope (owner waived
+# rotation/scrub 2026-12-03). Each line is a gitleaks fingerprint
+# (<path>:<rule>:<line>); re-fingerprint after editing the docs above.
+README.md:curl-auth-header:100
+README.md:curl-auth-header:626
+README.md:curl-auth-header:640
+skills/vectorizer-agent/SKILL.md:curl-auth-header:44
+skills/vectorizer-agent/SKILL.md:curl-auth-header:47

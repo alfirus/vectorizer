@@ -33,3 +33,20 @@ jobs:
           cache-dependency-path: mcp/package-lock.json
       - run: npm ci
       - run: npx tsc --noEmit
+
+  eval-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: go build ./...
+      - run: go vet ./evals/
+      - run: docker compose -f docker-compose.ci.yml up -d --build
+      - run: BASE=http://localhost:8091 sh evals/gate.sh
+      - run: docker compose -f docker-compose.ci.yml down
+        if: always()

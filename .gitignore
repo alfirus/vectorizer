@@ -12,6 +12,7 @@ cron_schedules.json
 # Build artifacts
 *.exe
 build/
+__pycache__/
 
 # IDE
 .vscode/
