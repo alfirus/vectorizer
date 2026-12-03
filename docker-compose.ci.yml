@@ -1,0 +1,63 @@
+# CI eval stack: chromadb + deterministic stub embedder + vectorizer.
+# Loopback-only, ephemeral — for the eval gate, NOT for production data.
+# Ports interpolate so crowded hosts can shift the stack:
+#   PORT=8191 GRPC_PORT=8195 CHROMA_PORT=8196 docker compose -f docker-compose.ci.yml up
+services:
+  chromadb:
+    image: chromadb/chroma:1.0.0
+    # No host ports: only the vectorizer talks to chroma here.
+    environment:
+      IS_PERSISTENT: "TRUE"
+      CHROMA_SERVER_HOST: 0.0.0.0
+      CHROMA_SERVER_HTTP_PORT: 8000
+    restart: "no"
+
+  stub-embed:
+    image: python:3.12-alpine
+    command: ["python3", "/stubs/stub_embed.py"]
+    volumes:
+      - ./evals/stub_embed.py:/stubs/stub_embed.py:ro
+    environment:
+      STUB_PORT: 8080
+      STUB_DIM: 64
+    restart: "no"
+
+  vectorizer:
+    build: .
+    ports:
+      - "127.0.0.1:${PORT:-8091}:${PORT:-8091}"
+      - "127.0.0.1:${GRPC_PORT:-8100}:${GRPC_PORT:-8100}"
+    environment:
+      PORT: ${PORT:-8091}
+      GRPC_PORT: ${GRPC_PORT:-8100}
+      GRPC_BIND: 127.0.0.1
+      CHROMA_HOST: chromadb
+      CHROMA_PORT: 8000
+      # Deterministic stub: measures pipeline, not embedding quality.
+      EMBED_PROVIDER: openai-compatible
+      OAI_COMPATIBLE_URL: http://stub-embed:8080
+      EMBED_MODEL: stub-hash
+      EMBED_DIMENSIONS: 64
+      LLM_ENABLED: "false"
+      # CI runs loopback-only on an ephemeral runner: open mode, no keys.
+      VECTORIZER_ALLOW_OPEN: "true"
+      # The relevance floor (RAG_MIN_SCORE) is calibrated for real embedding
+      # distributions; the token-hash stub's scores are not on that scale, so
+      # the gate disables the floor and asserts pipeline presence instead.
+      # Floor behavior itself is covered by product tests with real embeddings.
+      RAG_MIN_SCORE: "0"
+      # Fleet-exclusion probe asserts finance is hidden from /search/all.
+      SEARCH_EXCLUDE_WORKSPACES: finance
+      TTL_HOURS: 0
+    depends_on:
+      chromadb:
+        condition: service_started
+      stub-embed:
+        condition: service_started
+    restart: "no"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:${PORT:-8091}/api/v1/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
