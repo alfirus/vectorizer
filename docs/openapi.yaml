@@ -1,0 +1,2336 @@
+# Vectorizer REST API — OpenAPI 3.0 contract.
+#
+# Source of truth for the vectorizer <-> dashboard HTTP contract (P2-4).
+# Covers the full Fiber route table in app.go (buildApp, prefix /api/v1).
+#
+# Parity is enforced in CI:
+#   - vectorizer:  openapi_routes_test.go  (fails if a route in app.go is
+#                  missing here, or a path here has no route in app.go)
+#   - dashboard:   tests/contract/contract.test.mjs runs dashboard API calls
+#                  against tests/contract/vectorizer-stub.mjs, which serves
+#                  exactly the shapes documented here.
+#
+# Auth: every operation requires X-API-Key (legacy) or Bearer JWT when
+# AUTH_USE_AUTH=true, EXCEPT GET /health, GET /metrics, and OPTIONS.
+# 401 = missing/invalid credential, 403 = workspace mismatch / invalid key,
+# 429 = rate limited (50/s keyed, 10/s IP fallback), 400 = missing X-Agent
+# when REQUIRE_X_AGENT=true. 501 = stubbed endpoint (not implemented yet).
+# Removed in P0 V1 (#8): /keys and /workspaces/{workspace_id}/keys no
+# longer exist; do not re-add (parity test fails stale paths).
+openapi: 3.0.3
+info:
+  title: Vectorizer API
+  version: 0.4.0
+  description: >
+    Semantic memory service (ChromaDB + embeddings + optional LLM brain).
+    Version tracks the `version` field of GET /health (internal/version.Version,
+    served by buildApp in app.go).
+    Dashboard compatibility is defined in the dashboard repo at
+    lib/compat.ts (matrix) and docs/COMPATIBILITY.md.
+  contact:
+    name: Vectorizer
+servers:
+  - url: http://localhost:8091/api/v1
+    description: Local vectorizer (direct access; dashboard uses /api/vectorizer proxy)
+security:
+  - ApiKeyAuth: []
+  - BearerAuth: []
+tags:
+  - name: health
+    description: Liveness / observability (no auth)
+  - name: workspaces
+  - name: sessions
+  - name: messages
+  - name: code
+  - name: admin
+  - name: peers
+  - name: chat
+  - name: conclusions
+  - name: scopes
+  - name: webhooks
+  - name: usage
+  - name: brain
+    description: Requires LLM brain enabled, else 503
+paths:
+  # ---------------------------------------------------------------- health
+  /health:
+    get:
+      tags: [health]
+      summary: Service health (no auth)
+      security: []
+      operationId: getHealth
+      responses:
+        '200':
+          description: Health snapshot
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+  /metrics:
+    get:
+      tags: [health]
+      summary: Prometheus metrics (no auth, text/plain)
+      security: []
+      operationId: getMetrics
+      responses:
+        '200':
+          description: Prometheus exposition format
+          content:
+            text/plain:
+              schema:
+                type: string
+                example: "vectorizer_up 1\nvectorizer_messages_total 42\n"
+  # ------------------------------------------------------------ workspaces
+  /workspaces:
+    get:
+      tags: [workspaces]
+      summary: List workspace IDs
+      operationId: listWorkspaces
+      responses:
+        '200':
+          description: Workspace ID list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [workspaces]
+                properties:
+                  workspaces:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Workspace'
+    post:
+      tags: [workspaces]
+      summary: Create (idempotent — same name returns same workspace)
+      operationId: createWorkspace
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name:
+                  type: string
+                  minLength: 1
+                  maxLength: 512
+                  pattern: '^[A-Za-z0-9_-]+$'
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Workspace'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+  /workspaces/{id}:
+    parameters:
+      - $ref: '#/components/parameters/WorkspaceId'
+    get:
+      tags: [workspaces]
+      summary: Get workspace + stats
+      operationId: getWorkspace
+      responses:
+        '200':
+          description: Workspace with stats
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, stats]
+                properties:
+                  id:
+                    type: string
+                  stats:
+                    $ref: '#/components/schemas/WorkspaceStats'
+    put:
+      tags: [workspaces]
+      summary: Update workspace metadata
+      operationId: updateWorkspace
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                metadata:
+                  type: object
+      responses:
+        '200':
+          description: Updated flag
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [updated]
+                properties:
+                  updated:
+                    type: boolean
+    delete:
+      tags: [workspaces]
+      summary: Delete workspace
+      operationId: deleteWorkspace
+      responses:
+        '202':
+          description: Deleted
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [deleted]
+                properties:
+                  deleted:
+                    type: boolean
+  /workspaces/{id}/health:
+    get:
+      tags: [workspaces]
+      summary: Workspace health (doc count + live embedding status)
+      operationId: getWorkspaceHealth
+      parameters:
+        - $ref: '#/components/parameters/WorkspaceId'
+      responses:
+        '200':
+          description: Workspace health
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkspaceHealth'
+  /workspaces/{id}/search:
+    post:
+      tags: [workspaces]
+      summary: Scoped semantic search (legacy convenience route)
+      operationId: searchWorkspace
+      parameters:
+        - $ref: '#/components/parameters/WorkspaceId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [query]
+              properties:
+                query:
+                  type: string
+                n_results:
+                  type: integer
+                  default: 5
+      responses:
+        '200':
+          description: Results
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  results:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/SearchResult'
+  /workspaces/{id}/queue:
+    get:
+      tags: [workspaces]
+      summary: Ingest queue status (currently static idle)
+      operationId: getWorkspaceQueue
+      parameters:
+        - $ref: '#/components/parameters/WorkspaceId'
+      responses:
+        '200':
+          description: Queue status
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, pending]
+                properties:
+                  status:
+                    type: string
+                    example: idle
+                  pending:
+                    type: integer
+                    example: 0
+  /workspaces/{id}/dream:
+    post:
+      tags: [workspaces]
+      summary: Trigger offline dreamer consolidation once
+      operationId: triggerDream
+      parameters:
+        - $ref: '#/components/parameters/WorkspaceId'
+      responses:
+        '200':
+          description: Scheduled
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [scheduled]
+                properties:
+                  scheduled:
+                    type: boolean
+        '503':
+          $ref: '#/components/responses/BrainDisabled'
+  /workspaces/{id}/stats:
+    get:
+      tags: [workspaces]
+      summary: Document stats for a workspace
+      operationId: getWorkspaceStats
+      parameters:
+        - $ref: '#/components/parameters/WorkspaceId'
+      responses:
+        '200':
+          description: Stats
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkspaceStats'
+  /workspaces/{id}/ttl:
+    delete:
+      tags: [workspaces]
+      summary: TTL-delete old messages (requires TTL_HOURS or ?before=)
+      operationId: ttlDeleteWorkspace
+      parameters:
+        - $ref: '#/components/parameters/WorkspaceId'
+        - name: before
+          in: query
+          required: false
+          schema:
+            type: string
+            format: date-time
+      responses:
+        '200':
+          description: Delete count
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [deleted]
+                properties:
+                  deleted:
+                    type: integer
+        '400':
+          $ref: '#/components/responses/BadRequest'
+  /workspaces/{workspace_id}/sessions/{session_id}/context:
+    get:
+      tags: [sessions]
+      summary: Session context with rolling-window token budget
+      operationId: getSessionContext
+      parameters:
+        - $ref: '#/components/parameters/WorkspaceIdParam'
+        - name: session_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: tokens
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 10000
+      responses:
+        '200':
+          description: Fitted context
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [messages, representation, tokens_used, tokens_budget]
+                properties:
+                  messages:
+                    type: array
+                    items:
+                      type: object
+                  representation:
+                    type: string
+                  tokens_used:
+                    type: integer
+                  tokens_budget:
+                    type: integer
+  # -------------------------------------------------------------- sessions
+  /sessions:
+    get:
+      tags: [sessions]
+      summary: List sessions (?workspace_id= required)
+      operationId: listSessions
+      parameters:
+        - name: workspace_id
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Session list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [sessions]
+                properties:
+                  sessions:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Session'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+    post:
+      tags: [sessions]
+      summary: Create session marker
+      operationId: createSession
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [workspace_id, session_id]
+              properties:
+                workspace_id:
+                  type: string
+                session_id:
+                  type: string
+                title:
+                  type: string
+                peer_ids:
+                  type: array
+                  items:
+                    type: string
+                scope:
+                  type: string
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Session'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+  /sessions/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+    put:
+      tags: [sessions]
+      summary: Clone/update session (STUB — 501, use POST /sessions)
+      operationId: updateSession
+      responses:
+        '501':
+          $ref: '#/components/responses/NotImplemented'
+    delete:
+      tags: [sessions]
+      summary: Delete session (STUB — 501)
+      operationId: deleteSession
+      responses:
+        '501':
+          $ref: '#/components/responses/NotImplemented'
+  /sessions/{id}/clone:
+    post:
+      tags: [sessions]
+      summary: Clone session (STUB — 501, use POST /sessions)
+      operationId: cloneSession
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '501':
+          $ref: '#/components/responses/NotImplemented'
+  # -------------------------------------------------------------- messages
+  /messages:
+    get:
+      tags: [messages]
+      summary: List messages (?workspace_id= required)
+      operationId: listMessages
+      parameters:
+        - name: workspace_id
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: session_id
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 20
+            maximum: 100
+        - name: offset
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 0
+      responses:
+        '200':
+          description: Message chunk docs
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [messages, count]
+                properties:
+                  messages:
+                    type: array
+                    items:
+                      type: object
+                  count:
+                    type: integer
+        '400':
+          $ref: '#/components/responses/BadRequest'
+    post:
+      tags: [messages]
+      summary: Store one message
+      operationId: addMessage
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [workspace_id, session_id, role, content]
+              properties:
+                workspace_id:
+                  type: string
+                session_id:
+                  type: string
+                role:
+                  type: string
+                  enum: [user, assistant, system]
+                content:
+                  type: string
+                peer_id:
+                  type: string
+      responses:
+        '201':
+          description: Stored
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [stored]
+                properties:
+                  id:
+                    type: string
+                  workspace_id:
+                    type: string
+                  session_id:
+                    type: string
+                  role:
+                    type: string
+                  stored:
+                    type: boolean
+        '400':
+          $ref: '#/components/responses/BadRequest'
+  /messages/batch:
+    post:
+      tags: [messages]
+      summary: Store messages in batch
+      operationId: addBatchMessages
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [messages]
+              properties:
+                messages:
+                  type: array
+                  items:
+                    type: object
+      responses:
+        '201':
+          description: Stored
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ids:
+                    type: array
+                    items:
+                      type: string
+                  stored:
+                    type: integer
+        '400':
+          $ref: '#/components/responses/BadRequest'
+  /messages/search:
+    post:
+      tags: [messages]
+      summary: Semantic search (models.SearchRequest body)
+      operationId: searchMessages
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SearchRequest'
+      responses:
+        '200':
+          description: Ranked results
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SearchResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+    get:
+      tags: [messages]
+      summary: Simple search via query params
+      operationId: searchMessagesSimple
+      parameters:
+        - name: q
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: workspace_id
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: session_id
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: role
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: scope
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: peer_id
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: n_results
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 10
+        - name: hybrid
+          in: query
+          required: false
+          schema:
+            type: boolean
+      responses:
+        '200':
+          description: Ranked results
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SearchResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+  /messages/search/all:
+    post:
+      tags: [messages]
+      summary: Cross-workspace fused search (vector + BM25, RRF merged)
+      operationId: searchAllWorkspaces
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [query]
+              properties:
+                query:
+                  type: string
+                  maxLength: 5000
+                n_results:
+                  type: integer
+                  default: 10
+                hybrid:
+                  type: boolean
+      responses:
+        '200':
+          description: Merged results
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SearchResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+  /messages/pending:
+    get:
+      tags: [messages]
+      summary: Deferred-update inbox (telemetry-safe, no embed spend)
+      operationId: listPendingUpdates
+      parameters:
+        - name: workspace_id
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Pending update entries + count
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [pending, count]
+                properties:
+                  pending:
+                    type: array
+                    items:
+                      type: object
+                  count:
+                    type: integer
+  /messages/analytics:
+    get:
+      tags: [messages]
+      summary: Search analytics snapshot
+      operationId: getSearchAnalytics
+      responses:
+        '200':
+          description: Analytics
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SearchAnalytics'
+  /messages/upload:
+    post:
+      tags: [messages]
+      summary: Ingest text (multipart file= or JSON content/text/body/file)
+      operationId: uploadMessage
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [workspace_id, session_id]
+              properties:
+                workspace_id:
+                  type: string
+                session_id:
+                  type: string
+                content:
+                  type: string
+                text:
+                  type: string
+                body:
+                  type: string
+                file:
+                  type: string
+      responses:
+        '200':
+          description: Ingested
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  stored:
+                    type: boolean
+                  id:
+                    type: string
+        '400':
+          $ref: '#/components/responses/BadRequest'
+  /messages/grep:
+    get:
+      tags: [messages]
+      summary: Keyword grep (?workspace_id= & q= required)
+      operationId: grepMessages
+      parameters:
+        - name: workspace_id
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: q
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: session_id
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Keyword hits
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  results:
+                    type: array
+                    items:
+                      type: object
+        '400':
+          $ref: '#/components/responses/BadRequest'
+  /messages/temporal:
+    get:
+      tags: [messages]
+      summary: Time-bounded search (?workspace_id= & q= required)
+      operationId: temporalSearch
+      parameters:
+        - name: workspace_id
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: q
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: after
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: before
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: session_id
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Time-filtered hits
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  results:
+                    type: array
+                    items:
+                      type: object
+        '400':
+          $ref: '#/components/responses/BadRequest'
+  /messages/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      tags: [messages]
+      summary: Get one message by ID (?workspace_id= hint optional)
+      operationId: getMessageById
+      parameters:
+        - name: workspace_id
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Message doc
+          content:
+            application/json:
+              schema:
+                type: object
+        '404':
+          $ref: '#/components/responses/NotFound'
+    put:
+      tags: [messages]
+      summary: Correct a message (delete + re-add under same ID)
+      operationId: updateMessage
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [content]
+              properties:
+                content:
+                  type: string
+                sections:
+                  type: object
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [updated]
+                properties:
+                  updated:
+                    type: boolean
+                  id:
+                    type: string
+    delete:
+      tags: [messages]
+      summary: Forget a message (deletes all chunks)
+      operationId: deleteMessage
+      parameters:
+        - name: workspace_id
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Deletion receipt
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [deleted, id]
+                properties:
+                  deleted:
+                    type: boolean
+                  id:
+                    type: string
+                  workspace_id:
+                    type: string
+                  chunks_deleted:
+                    type: integer
+        '404':
+          $ref: '#/components/responses/NotFound'
+  # ------------------------------------------------------------------ code
+  /code/index:
+    post:
+      tags: [code]
+      summary: Index a server-local repo path (walk + symbol chunks)
+      operationId: indexCode
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [path]
+              properties:
+                path:
+                  type: string
+                  description: Server-local repo path (file or dir)
+                workspace_id:
+                  type: string
+                session_id:
+                  type: string
+      responses:
+        '200':
+          description: Index result
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  workspace_id:
+                    type: string
+                  files:
+                    type: integer
+                  symbols:
+                    type: integer
+        '400':
+          $ref: '#/components/responses/BadRequest'
+  /code/symbols:
+    get:
+      tags: [code]
+      summary: List indexed symbols (?workspace_id= required)
+      operationId: listCodeSymbols
+      parameters:
+        - name: workspace_id
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: file
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: offset
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 0
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 200
+            maximum: 500
+      responses:
+        '200':
+          description: Symbols (deduped by file, paged)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  symbols:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/CodeSymbol'
+                  count:
+                    type: integer
+        '400':
+          $ref: '#/components/responses/BadRequest'
+  /code/callers:
+    get:
+      tags: [code]
+      summary: Who calls this symbol (?workspace_id= & symbol= required)
+      operationId: getCodeCallers
+      parameters:
+        - name: workspace_id
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: symbol
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Caller list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [workspace_id, symbol, callers, count]
+                properties:
+                  workspace_id:
+                    type: string
+                  symbol:
+                    type: string
+                  callers:
+                    type: array
+                    items:
+                      type: string
+                  count:
+                    type: integer
+        '400':
+          $ref: '#/components/responses/BadRequest'
+  # ----------------------------------------------------------------- admin
+  /admin/embedding:
+    get:
+      tags: [admin]
+      summary: Current embedding model
+      operationId: getEmbedding
+      responses:
+        '200':
+          description: Model name
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [model]
+                properties:
+                  model:
+                    type: string
+    post:
+      tags: [admin]
+      summary: Hot-swap embedding model (no restart)
+      operationId: setEmbedding
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                model:
+                  type: string
+                base_url:
+                  type: string
+      responses:
+        '200':
+          description: Swap receipt
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [model, hot_swapped]
+                properties:
+                  model:
+                    type: string
+                  hot_swapped:
+                    type: boolean
+  # ----------------------------------------------------------- peers + chat
+  /workspaces/{workspace_id}/peers:
+    parameters:
+      - $ref: '#/components/parameters/WorkspaceIdParam'
+    get:
+      tags: [peers]
+      summary: List peers
+      operationId: listPeers
+      responses:
+        '200':
+          description: Peer list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [peers]
+                properties:
+                  peers:
+                    type: array
+                    items:
+                      type: object
+    post:
+      tags: [peers]
+      summary: Create peer
+      operationId: createPeer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                id:
+                  type: string
+                name:
+                  type: string
+                metadata:
+                  type: object
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, name]
+                properties:
+                  id:
+                    type: string
+                  name:
+                    type: string
+        '400':
+          $ref: '#/components/responses/BadRequest'
+  /workspaces/{workspace_id}/peers/{peer_id}:
+    parameters:
+      - $ref: '#/components/parameters/WorkspaceIdParam'
+      - name: peer_id
+        in: path
+        required: true
+        schema:
+          type: string
+    put:
+      tags: [peers]
+      summary: Update peer (currently ack-only)
+      operationId: updatePeer
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: Ack
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [updated]
+                properties:
+                  updated:
+                    type: boolean
+  /workspaces/{workspace_id}/peers/{peer_id}/sessions:
+    get:
+      tags: [peers]
+      summary: Sessions visible to a peer
+      operationId: getPeerSessions
+      parameters:
+        - $ref: '#/components/parameters/WorkspaceIdParam'
+        - name: peer_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Session list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [sessions]
+                properties:
+                  sessions:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Session'
+  /workspaces/{workspace_id}/peers/{peer_id}/chat:
+    post:
+      tags: [chat]
+      summary: Peer-to-peer chat via LLM brain
+      operationId: peerChat
+      parameters:
+        - $ref: '#/components/parameters/WorkspaceIdParam'
+        - name: peer_id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChatRequest'
+      responses:
+        '200':
+          description: Chat answer
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChatResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '503':
+          $ref: '#/components/responses/BrainDisabled'
+  /workspaces/{workspace_id}/peers/{peer_id}/card:
+    parameters:
+      - $ref: '#/components/parameters/WorkspaceIdParam'
+      - name: peer_id
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      tags: [peers]
+      summary: Get peer card lines
+      operationId: getPeerCard
+      responses:
+        '200':
+          description: Card lines
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [peer_id, lines]
+                properties:
+                  peer_id:
+                    type: string
+                  lines:
+                    type: array
+                    items:
+                      type: string
+    put:
+      tags: [peers]
+      summary: Set peer card lines
+      operationId: setPeerCard
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [lines]
+              properties:
+                lines:
+                  type: array
+                  items:
+                    type: string
+      responses:
+        '200':
+          description: Updated flag
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [updated]
+                properties:
+                  updated:
+                    type: boolean
+  /workspaces/{workspace_id}/peers/{peer_id}/representation:
+    post:
+      tags: [peers]
+      summary: Peer representation (?session_id= optional)
+      operationId: getPeerRepresentation
+      parameters:
+        - $ref: '#/components/parameters/WorkspaceIdParam'
+        - name: peer_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: session_id
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Representation text + conclusions
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  text:
+                    type: string
+                  conclusions:
+                    type: array
+                    items:
+                      type: object
+  /workspaces/{workspace_id}/chat:
+    post:
+      tags: [chat]
+      summary: Workspace chat via LLM brain
+      operationId: workspaceChat
+      parameters:
+        - $ref: '#/components/parameters/WorkspaceIdParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChatRequest'
+      responses:
+        '200':
+          description: Chat answer
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChatResponse'
+        '503':
+          $ref: '#/components/responses/BrainDisabled'
+  /workspaces/{workspace_id}/chat/stream:
+    get:
+      tags: [chat]
+      summary: Workspace chat stream (SSE)
+      operationId: workspaceChatStream
+      parameters:
+        - $ref: '#/components/parameters/WorkspaceIdParam'
+      responses:
+        '200':
+          description: SSE event stream
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        '503':
+          $ref: '#/components/responses/BrainDisabled'
+  # ------------------------------------------------------------ conclusions
+  /conclusions:
+    get:
+      tags: [conclusions]
+      summary: List conclusions (?workspace_id= optional filter)
+      operationId: listConclusions
+      parameters:
+        - name: workspace_id
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: peer_id
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 25
+        - name: offset
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 0
+      responses:
+        '200':
+          description: Conclusion docs
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [conclusions]
+                properties:
+                  conclusions:
+                    type: array
+                    items:
+                      type: object
+    post:
+      tags: [conclusions]
+      summary: Store a conclusion
+      operationId: createConclusion
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [workspace_id, content]
+              properties:
+                workspace_id:
+                  type: string
+                peer_id:
+                  type: string
+                content:
+                  type: string
+                metadata:
+                  type: object
+      responses:
+        '201':
+          description: Created ID
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id]
+                properties:
+                  id:
+                    type: string
+        '400':
+          $ref: '#/components/responses/BadRequest'
+  /conclusions/batch:
+    post:
+      tags: [conclusions]
+      summary: Store conclusions in batch
+      operationId: batchConclusions
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [conclusions]
+              properties:
+                conclusions:
+                  type: array
+                  items:
+                    type: object
+      responses:
+        '200':
+          description: Created IDs
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ids:
+                    type: array
+                    items:
+                      type: string
+  /conclusions/query:
+    post:
+      tags: [conclusions]
+      summary: Semantic query over conclusions
+      operationId: queryConclusions
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [workspace_id, query]
+              properties:
+                workspace_id:
+                  type: string
+                query:
+                  type: string
+                n_results:
+                  type: integer
+                  default: 5
+      responses:
+        '200':
+          description: Matches
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  results:
+                    type: array
+                    items:
+                      type: object
+  /conclusions/{id}:
+    delete:
+      tags: [conclusions]
+      summary: Delete a conclusion (?workspace_id= required)
+      operationId: deleteConclusion
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: workspace_id
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Deleted flag
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [deleted]
+                properties:
+                  deleted:
+                    type: boolean
+  /representations:
+    get:
+      tags: [conclusions]
+      summary: Representation text + supporting conclusions
+      operationId: getRepresentation
+      parameters:
+        - name: workspace_id
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: peer_id
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: session_id
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: max_conclusions
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 25
+      responses:
+        '200':
+          description: Representation
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  representation:
+                    type: string
+                  conclusions:
+                    type: array
+                    items:
+                      type: object
+  /conclusions/trace:
+    get:
+      tags: [conclusions]
+      summary: Provenance walk (?workspace_id= & id= required)
+      operationId: traceConclusion
+      parameters:
+        - name: workspace_id
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: id
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: direction
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [forward, reverse]
+            default: forward
+        - name: depth
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 5
+      responses:
+        '200':
+          description: Provenance graph (forward = why-believe, reverse = blast radius)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [direction, id, nodes, count]
+                properties:
+                  direction:
+                    type: string
+                  id:
+                    type: string
+                  nodes:
+                    type: array
+                    items:
+                      type: object
+                  count:
+                    type: integer
+        '400':
+          $ref: '#/components/responses/BadRequest'
+  /conclusions/stale:
+    get:
+      tags: [conclusions]
+      summary: Dead-knowledge review proposals (?workspace_id= required)
+      operationId: staleConclusions
+      parameters:
+        - name: workspace_id
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: max_age_days
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 90
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 50
+      responses:
+        '200':
+          description: Candidates (proposals only — nothing deleted here)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [workspace_id, candidates, count]
+                properties:
+                  workspace_id:
+                    type: string
+                  candidates:
+                    type: array
+                    items:
+                      type: object
+                  count:
+                    type: integer
+        '400':
+          $ref: '#/components/responses/BadRequest'
+  /conclusions/brief:
+    get:
+      tags: [conclusions]
+      summary: One-shot session-start overview (?workspace_id= required)
+      operationId: briefConclusion
+      parameters:
+        - name: workspace_id
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: peer_id
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: max_conclusions
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 10
+        - name: include_stale
+          in: query
+          required: false
+          schema:
+            type: boolean
+            default: false
+      responses:
+        '200':
+          description: Brief payload
+          content:
+            application/json:
+              schema:
+                type: object
+        '400':
+          $ref: '#/components/responses/BadRequest'
+  # ----------------------------------------------------------------- scopes
+  /workspaces/{workspace_id}/scopes:
+    parameters:
+      - $ref: '#/components/parameters/WorkspaceIdParam'
+    get:
+      tags: [scopes]
+      summary: List scopes
+      operationId: listScopes
+      responses:
+        '200':
+          description: Scope list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [scopes]
+                properties:
+                  scopes:
+                    type: array
+                    items:
+                      type: object
+    post:
+      tags: [scopes]
+      summary: Create scope
+      operationId: createScope
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name:
+                  type: string
+                id:
+                  type: string
+                sessions:
+                  type: array
+                  items:
+                    type: string
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id]
+                properties:
+                  id:
+                    type: string
+                  sessions:
+                    type: array
+                    items:
+                      type: string
+        '400':
+          $ref: '#/components/responses/BadRequest'
+  /workspaces/{workspace_id}/scopes/{scope_id}:
+    parameters:
+      - $ref: '#/components/parameters/WorkspaceIdParam'
+      - name: scope_id
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      tags: [scopes]
+      summary: Get scope
+      operationId: getScope
+      responses:
+        '200':
+          description: Scope object
+          content:
+            application/json:
+              schema:
+                type: object
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /workspaces/{workspace_id}/scopes/{scope_id}/sessions:
+    parameters:
+      - $ref: '#/components/parameters/WorkspaceIdParam'
+      - name: scope_id
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      tags: [scopes]
+      summary: Sessions in scope
+      operationId: getScopeSessions
+      responses:
+        '200':
+          description: Session list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [sessions]
+                properties:
+                  sessions:
+                    type: array
+                    items:
+                      type: object
+    post:
+      tags: [scopes]
+      summary: Add sessions to scope
+      operationId: addScopeSessions
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                sessions:
+                  type: array
+                  items:
+                    type: string
+                session_ids:
+                  type: array
+                  items:
+                    type: string
+      responses:
+        '200':
+          description: Updated flag
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [updated]
+                properties:
+                  updated:
+                    type: boolean
+  /workspaces/{workspace_id}/scopes/{scope_id}/sessions/{session_id}:
+    delete:
+      tags: [scopes]
+      summary: Remove session from scope
+      operationId: removeScopeSession
+      parameters:
+        - $ref: '#/components/parameters/WorkspaceIdParam'
+        - name: scope_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: session_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Removed flag
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [removed]
+                properties:
+                  removed:
+                    type: boolean
+  /workspaces/{workspace_id}/scopes/{scope_id}/status:
+    get:
+      tags: [scopes]
+      summary: Scope status (session count)
+      operationId: getScopeStatus
+      parameters:
+        - $ref: '#/components/parameters/WorkspaceIdParam'
+        - name: scope_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Status
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [scope, session_count, sessions]
+                properties:
+                  scope:
+                    type: string
+                  session_count:
+                    type: integer
+                  sessions:
+                    type: array
+                    items:
+                      type: object
+  # --------------------------------------------------------------- webhooks
+  /webhooks:
+    get:
+      tags: [webhooks]
+      summary: List webhook endpoints (?workspace_id= optional filter)
+      operationId: listWebhooks
+      parameters:
+        - name: workspace_id
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Endpoint list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [endpoints]
+                properties:
+                  endpoints:
+                    type: array
+                    items:
+                      type: object
+    post:
+      tags: [webhooks]
+      summary: Register webhook
+      operationId: registerWebhook
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [workspace_id, url]
+              properties:
+                workspace_id:
+                  type: string
+                url:
+                  type: string
+                  format: uri
+                events:
+                  type: array
+                  items:
+                    type: string
+      responses:
+        '200':
+          description: Registration receipt
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [registered]
+                properties:
+                  registered:
+                    type: boolean
+        '400':
+          $ref: '#/components/responses/BadRequest'
+  /webhooks/{id}:
+    delete:
+      tags: [webhooks]
+      summary: Delete webhook (STUB — 501)
+      operationId: deleteWebhook
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '501':
+          $ref: '#/components/responses/NotImplemented'
+  /webhooks/test:
+    get:
+      tags: [webhooks]
+      summary: Fire test event (?workspace_id= defaults to "default")
+      operationId: testWebhook
+      parameters:
+        - name: workspace_id
+          in: query
+          required: false
+          schema:
+            type: string
+            default: default
+      responses:
+        '200':
+          description: Fired receipt
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [fired]
+                properties:
+                  fired:
+                    type: boolean
+  # ------------------------------------------------------------------ usage
+  /usage/daily:
+    get:
+      tags: [usage]
+      summary: Per-day usage (?days= 1..90, default 30). Telemetry — never logged.
+      operationId: getUsageDaily
+      parameters:
+        - name: days
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 90
+            default: 30
+      responses:
+        '200':
+          description: Day buckets
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [days]
+                properties:
+                  days:
+                    type: array
+                    items:
+                      type: object
+  # ------------------------------------------------------------------ brain
+  /brain/summarize:
+    post:
+      tags: [brain]
+      summary: Summarize text or workspace/session messages
+      operationId: summarize
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                text:
+                  type: string
+                max_chars:
+                  type: integer
+                workspace_id:
+                  type: string
+                session_id:
+                  type: string
+      responses:
+        '200':
+          description: Summary
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [summary]
+                properties:
+                  summary:
+                    type: string
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/BrainDisabled'
+  /brain/summarize/stream:
+    get:
+      tags: [brain]
+      summary: Summarize stream (SSE)
+      operationId: summarizeStream
+      responses:
+        '200':
+          description: SSE event stream
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        '503':
+          $ref: '#/components/responses/BrainDisabled'
+  /brain/ask:
+    post:
+      tags: [brain]
+      summary: Ask with retrieved context (404 when no relevant context)
+      operationId: askBrain
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [question]
+              properties:
+                question:
+                  type: string
+                context:
+                  type: string
+                workspace_id:
+                  type: string
+                session_id:
+                  type: string
+      responses:
+        '200':
+          description: Answer + sources
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BrainResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/BrainDisabled'
+components:
+  securitySchemes:
+    ApiKeyAuth:
+      type: apiKey
+      in: header
+      name: X-API-Key
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  parameters:
+    WorkspaceId:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+    WorkspaceIdParam:
+      name: workspace_id
+      in: path
+      required: true
+      schema:
+        type: string
+  responses:
+    BadRequest:
+      description: Invalid request
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    NotFound:
+      description: Not found
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    NotImplemented:
+      description: Stubbed endpoint (not implemented yet)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    BrainDisabled:
+      description: LLM brain not enabled
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+    HealthResponse:
+      type: object
+      required: [status, name, version]
+      properties:
+        status:
+          type: string
+          enum: [ok, degraded]
+        name:
+          type: string
+          example: vectorizer
+        version:
+          type: string
+          example: 0.3.0
+          description: Informational only — compare with dashboard matrix in lib/compat.ts
+        llm_enabled:
+          type: boolean
+        chromadb:
+          type: string
+        embedding_model:
+          type: string
+        embedding:
+          type: string
+        embedding_error:
+          type: string
+        embedding_last_ok:
+          type: string
+    Workspace:
+      type: object
+      required: [id]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        created_at:
+          type: string
+        document_count:
+          type: integer
+    WorkspaceStats:
+      type: object
+      properties:
+        workspace_id:
+          type: string
+        document_count:
+          type: integer
+    WorkspaceHealth:
+      type: object
+      required: [status]
+      properties:
+        workspace_id:
+          type: string
+        document_count:
+          type: integer
+        embedding_model:
+          type: string
+        embedding_dim:
+          type: integer
+        status:
+          type: string
+    Message:
+      type: object
+      properties:
+        id:
+          type: string
+        workspace_id:
+          type: string
+        session_id:
+          type: string
+        role:
+          type: string
+          enum: [user, assistant, system]
+        content:
+          type: string
+        timestamp:
+          type: string
+    SearchRequest:
+      type: object
+      required: [query]
+      properties:
+        query:
+          type: string
+          maxLength: 5000
+        n_results:
+          type: integer
+          default: 10
+        where:
+          type: object
+          description: Filters — workspace_id, session_id, role, scope, peer_id, hybrid
+          additionalProperties: true
+    SearchResult:
+      type: object
+      required: [id, document]
+      properties:
+        id:
+          type: string
+        score:
+          type: number
+        distance:
+          type: number
+        document:
+          type: string
+        metadata:
+          type: object
+        source:
+          type: string
+          enum: [semantic, keyword, hybrid, temporal]
+    SearchResponse:
+      type: object
+      required: [results]
+      properties:
+        results:
+          type: array
+          items:
+            $ref: '#/components/schemas/SearchResult'
+        count:
+          type: integer
+    SearchAnalytics:
+      type: object
+      properties:
+        total_workspaces:
+          type: integer
+        total_documents:
+          type: integer
+        workspaces:
+          type: array
+          items:
+            type: object
+    Session:
+      type: object
+      required: [session_id, workspace_id]
+      properties:
+        session_id:
+          type: string
+        workspace_id:
+          type: string
+        title:
+          type: string
+        peer_ids:
+          type: array
+          items:
+            type: string
+        scope:
+          type: string
+    ChatRequest:
+      type: object
+      required: [query]
+      properties:
+        query:
+          type: string
+        observer:
+          type: string
+        observed:
+          type: string
+        session_id:
+          type: string
+        reasoning_level:
+          type: string
+          enum: [none, low, medium, high, max]
+          default: low
+    ChatResponse:
+      type: object
+      properties:
+        answer:
+          type: string
+        sources:
+          type: array
+          items:
+            type: object
+    BrainResponse:
+      type: object
+      required: [answer]
+      properties:
+        answer:
+          type: string
+        sources:
+          type: array
+          items:
+            type: object
+    CodeSymbol:
+      type: object
+      required: [file]
+      properties:
+        file:
+          type: string
+        language:
+          type: string
+        symbols:
+          type: string
+    HygieneDigest:
+      type: object
+      required: [profile, timestamp, stored, spliced, trimmed, deleted, health, exceptions]
+      properties:
+        profile:
+          type: string
+        timestamp:
+          type: string
+        stored:
+          type: integer
+        spliced:
+          type: integer
+        trimmed:
+          type: integer
+        deleted:
+          type: integer
+        health:
+          type: string
+        exceptions:
+          type: string

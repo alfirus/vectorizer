@@ -1,0 +1,26 @@
+# P2-4 contract gate: OpenAPI spec MUST stay in lockstep with main.go.
+# Fails the build when a route is added/removed/renamed without updating
+# docs/openapi.yaml (or vice versa). Dashboard runs the mirror gate against
+# the stub (dashboard/.github/workflows/dashboard-contract.yml).
+name: openapi-contract
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+  merge_request_event:
+
+jobs:
+  parity:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+          cache: true
+      - name: Route-parity test (main.go <-> docs/openapi.yaml)
+        run: go test -run TestOpenAPIRouteParity -count=1 .
+      - name: Validate YAML parses
+        run: python3 -c "import yaml,sys; yaml.safe_load(open('docs/openapi.yaml')); print('yaml OK')"
