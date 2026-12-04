@@ -75,7 +75,7 @@ services:
               capabilities: [gpu]
 
   chromadb:
-    image: chromadb/chroma:1.0.0
+    image: chromadb/chroma:1.5.9
     container_name: vectorizer-chromadb
     ports:
       - "127.0.0.1:${CHROMA_PORT:-8100}:8000"
