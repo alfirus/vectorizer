@@ -68,9 +68,9 @@ services:
       start_period: 20s
 
   chromadb:
-    # Canonical ChromaDB pin: 1.0.0 everywhere (P0-1). Validate a new minor
+    # Canonical ChromaDB pin: 1.5.9 everywhere (bumped t_b0a44f6e 2026-11-13; was 1.0.0) (P0-1). Validate a new minor
     # in staging before bumping both compose files + docs together.
-    image: chromadb/chroma:1.0.0
+    image: chromadb/chroma:1.5.9
     container_name: vectorizer-chromadb
     ports:
       - "127.0.0.1:8102:8000"
@@ -88,6 +88,8 @@ services:
       IS_PERSISTENT: "TRUE"
       CHROMA_SERVER_HOST: 0.0.0.0
       CHROMA_SERVER_HTTP_PORT: 8000
+      # t_5017d0fd: backtrace on the 22:00 UTC compactor panic (wrapped_message.rs:88).
+      RUST_BACKTRACE: "1"
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "/busybox", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8000/api/v2/heartbeat"]

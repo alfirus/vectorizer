@@ -10,6 +10,9 @@
 #                    GET /count each (expect numeric) + one POST /get limit=1
 #                    (expect ids). Catches the compactor/backfill fault class
 #                    (t_d1b3b72e) that stays green on version+count>0 alone.
+#                    # t_3647ed48 (2026-12-02): transient ~70s Chroma stalls ride
+#                    # through via 8s+45s+25s retry on /count and dual-pass 25s
+#                    # /stats; hard faults still page a few minutes later.
 #                    Sample: ws_code_ags + probe-content-only + ws_global (the
 #                    _global workspace's canonical collection since 807760b;
 #                    the pre-canonical raw name ws__global is tolerated as a
@@ -34,6 +37,7 @@ set -uo pipefail
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 
 OPS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+APP_DIR="$(dirname "$OPS")"   # /opt/vectorizer: .env (DEFAULT_API_KEY) lives here
 BK="${BACKUP_ROOT:-$HOME/backups}/vectorizer"
 STATE=$HOME/.local/state/vectorizer-ops
 LOCK="$BK/.backup.lock"
@@ -100,6 +104,8 @@ if [ "$CH_OK" = "yes" ]; then
     local _label="$1" _pid="$2" _cnt
     [ -z "$GET_ID" ] && GET_ID="$_pid:$_label"
     _cnt=$(curl -s --max-time 8 "$CH_BASE/$_pid/count" 2>/dev/null || true)
+    # t_3647ed48: one delayed retry rides through transient ~60-70s Chroma stalls
+    case "$_cnt" in ''|*[!0-9]*) sleep 45; _cnt=$(curl -s --max-time 25 "$CH_BASE/$_pid/count" 2>/dev/null || true) ;; esac
     case "$_cnt" in
       ''|*[!0-9]*) READ_FAILS+=("$_label:count=$(printf '%.120s' "$_cnt")") ;;
       *) READ_OK+=("$_label=$_cnt") ;;
@@ -126,7 +132,7 @@ if [ "$CH_OK" = "yes" ]; then
   fi
   if [ "${#READ_OK[@]}" -gt 0 ]; then
     _gid=${GET_ID%%:*}; _gname=${GET_ID#*:}
-    _get=$(curl -s --max-time 8 -X POST "$CH_BASE/$_gid/get" \
+    _get=$(curl -s --max-time 25 -X POST "$CH_BASE/$_gid/get" \
       -H 'Content-Type: application/json' -d '{"limit":1,"include":["documents"]}' 2>/dev/null || true)
     _nids=$(printf '%s' "$_get" | jq '.ids | length' 2>/dev/null || echo 0)
     if [ "${_nids:-0}" -gt 0 ] 2>/dev/null; then
@@ -141,6 +147,64 @@ if [ "$CH_OK" = "yes" ]; then
     emit FAIL chromadb-read "${READ_FAILS[*]}"
     SVC_FAILS+=("chromadb-read ${READ_FAILS[*]}")
   fi
+fi
+
+# --- vectorizer write canary (t_d6b3df3c): store + immediate delete ---
+# Catches the compactor-wedge write fault class: every store 500s with
+# "Error sending message to compactor" while reads stay green (t_5c5e9cc6).
+# Reuses the fleet_probe.sh pattern: X-API-Key from the app .env (mode 600,
+# same ubuntu user as this cron job). One probe message, deleted at once;
+# any failure feeds VectorizerHealth like every other check above.
+VZ_KEY=$(sed -n 's/^DEFAULT_API_KEY=//p' "$APP_DIR/.env" 2>/dev/null | head -1)
+WRITE_WS=""
+if [ -n "$VZ_KEY" ]; then
+  for _pass in 1 2; do
+    # t_3647ed48: second pass rides through transient ~60s stalls
+    if [ "$_pass" = 2 ]; then [ -n "$WRITE_WS" ] && break; sleep 45; fi
+    for _c in ws_global ws_aisyah ws_maisarah ws_sofia; do
+    if [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 25 \
+        -H "X-API-Key: $VZ_KEY" \
+        "http://127.0.0.1:8091/api/v1/workspaces/$_c/stats" 2>/dev/null)" = "200" ]; then
+      WRITE_WS="$_c"; break
+    fi
+    done
+    [ -n "$WRITE_WS" ] && break
+  done
+fi
+if [ -z "$VZ_KEY" ]; then
+  emit FAIL vectorizer-write "no DEFAULT_API_KEY in $APP_DIR/.env"
+  SVC_FAILS+=("vectorizer-write no-key")
+elif [ -z "$WRITE_WS" ]; then
+  emit FAIL vectorizer-write "no responsive workspace (ws_global/ws_aisyah/ws_maisarah/ws_sofia stats != 200)"
+  SVC_FAILS+=("vectorizer-write no-workspace")
+else
+  WC_CODE=$(curl -s -o "$STATE/write_canary.json" -w '%{http_code}' --max-time 60 \
+    -H "X-API-Key: $VZ_KEY" -H 'Content-Type: application/json' \
+    -d "{\"workspace_id\":\"$WRITE_WS\",\"session_id\":\"ops-write-canary\",\"role\":\"system\",\"content\":\"hourly write canary t_d6b3df3c - safe to delete\"}" \
+    http://127.0.0.1:8091/api/v1/messages 2>/dev/null || echo 000)
+  case "$WC_CODE" in
+    201)
+      WC_ID=$(grep -o '"id":"[^"]*"' "$STATE/write_canary.json" 2>/dev/null | head -1 | cut -d'"' -f4)
+      if [ -z "$WC_ID" ]; then
+        emit FAIL vectorizer-write "store=201 on $WRITE_WS but no id captured"
+        SVC_FAILS+=("vectorizer-write no-id")
+      else
+        WD_CODE=$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 -X DELETE \
+          -H "X-API-Key: $VZ_KEY" \
+          "http://127.0.0.1:8091/api/v1/messages/$WC_ID" 2>/dev/null || echo 000)
+        case "$WD_CODE" in
+          200|404) emit OK vectorizer-write "store=201 delete=$WD_CODE ws=$WRITE_WS cleaned" ;;
+          *) emit FAIL vectorizer-write "store=201 on $WRITE_WS but cleanup delete=$WD_CODE id=$WC_ID"
+             SVC_FAILS+=("vectorizer-write cleanup=$WD_CODE") ;;
+        esac
+      fi
+      ;;
+    *)
+      emit FAIL vectorizer-write "store=$WC_CODE ws=$WRITE_WS $(head -c 120 "$STATE/write_canary.json" 2>/dev/null)"
+      SVC_FAILS+=("vectorizer-write store=$WC_CODE")
+      ;;
+  esac
+  rm -f "$STATE/write_canary.json"
 fi
 
 # mcp: any HTTP status proves the process answers (404 on / is normal)
