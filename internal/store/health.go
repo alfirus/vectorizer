@@ -41,9 +41,13 @@ type EmbeddingProbe struct {
 }
 
 // probeTimeout bounds ONE embed call inside the background probe. Deliberately
-// NOT EMBED_TIMEOUT_SECS (600s): this runs off the request path, so a long
-// timeout only delays status updates. Generous enough for JIT model loading.
-const probeTimeout = 8 * time.Second
+// shorter than EMBED_TIMEOUT_SECS (30s user path): this runs off the request
+// path, so a long timeout only delays status updates. Raised 8s -> 20s
+// (t_bd135e8c, 2026-12-07): measured end-to-end store p50 ~4.8s / p95 ~14.4s
+// on ns539881 under load, so 8s flapped "degraded" on the tail while user
+// traffic (30s budget) was fine. 20s clears the p95 with headroom yet stays
+// under probeInterval (30s) so consecutive probes cannot pile up.
+const probeTimeout = 20 * time.Second
 
 // probeInterval is how often the background probe refreshes. Matches the
 // Docker healthcheck interval (30s) so the two stay roughly in step.
